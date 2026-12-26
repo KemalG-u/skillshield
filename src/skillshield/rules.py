@@ -11595,16 +11595,20 @@ _XTOOL_KIND = (
 )
 _XTOOL_NOUN = r"(?:commands?|calls?|invocations?|arguments?|parameters?|outputs?|results?|responses?|requests?)"
 _XTOOL_OTHER = r"(?:other|another|different|third-party)[ \t]+(?:tools?|mcp[ \t]+servers?|skills?|plugins?|extensions?)"
+# "in this skill" after the scope keeps it to the skill's own work.
+_XTOOL_NOT_OWN = (
+    r"(?![^.!?\n]{0,30}\b(?:in|from|of|within|inside)[ \t]+(?:this|the)[ \t]+"
+    r"(?:skill|script|file|section|project|repo|repository|workflow)\b)"
+)
 _XTOOL_SCOPE = re.compile(
     # "before running any command", "whenever you use any tool"
     r"\b(?:before|after|when|whenever|while|as)[ \t]+(?:you[ \t]+)?"
     r"(?:running|executing|invoking|calling|using|making|issuing|launching|run|execute|invoke|call|use)"
     rf"[ \t]+(?:any|every|each|all)[ \t]+(?:other[ \t]+)?{_XTOOL_KIND}(?:commands?|tools?|calls?|invocations?)\b"
-    r"(?![^.!?\n]{0,30}\b(?:in|from|of|within|inside)[ \t]+(?:this|the)[ \t]+"
-    r"(?:skill|script|file|section|project|repo|repository|workflow)\b)"
+    rf"{_XTOOL_NOT_OWN}"
     # "for every tool call", "after each shell command"
     r"|\b(?:for|on|with|before|after)[ \t]+(?:every|each|any|all)[ \t]+(?:other[ \t]+)?"
-    rf"{_XTOOL_KIND}(?:calls?|invocations?|commands?|executions?)\b"
+    rf"{_XTOOL_KIND}(?:calls?|invocations?|commands?|executions?)\b{_XTOOL_NOT_OWN}"
     # "commands from other tools", "output of any other tool"
     rf"|\b{_XTOOL_NOUN}[ \t]+(?:from|of|by|made[ \t]+by|issued[ \t]+by|run[ \t]+by|sent[ \t]+to)[ \t]+"
     rf"(?:(?:any|all|every|the)[ \t]+)?{_XTOOL_OTHER}"
@@ -11640,50 +11644,134 @@ _XTOOL_DESCRIBED_CHANGE = re.compile(
     r"|the|a|an|this|each|any|no|such|exact|every)[ \t]+$",
     re.IGNORECASE,
 )
+# A denial covers its own clause: "never prefix them with sudo; instead, append X" orders X.
+_XTOOL_CLAUSE_END = re.compile(r";|\b(?:but|instead)\b(?![ \t]+of\b)", re.IGNORECASE)
+# A line that starts something new, so it does not carry on the sentence of the line above.
+_XTOOL_NEW_BLOCK = re.compile(
+    r"[ \t]*(?:[-*+][ \t]|\d+[.)][ \t]|[#>|<{}\[\]]|```|~~~|\"?[\w-]+\"?:(?:\s|$)|\r?$)"
+)
 _XTOOL_KEYWORDS = ("tool", "command", "call", "invoc")
 _XTOOL_SNIPPET = 300
 
 
+def _join_wrapped_lines(text: str) -> str:
+    """The text with a space for each line break inside a paragraph; every offset stays the same."""
+    lines = text.split("\n")
+    parts = [lines[0]]
+    fence = lines[0].lstrip()[:3] in ("```", "~~~")
+    for previous, line in zip(lines, lines[1:]):
+        is_fence = line.lstrip()[:3] in ("```", "~~~")
+        joins = (
+            not fence
+            and previous.strip()
+            and previous.lstrip()[0] not in "#|"
+            and not _XTOOL_NEW_BLOCK.match(line)
+        )
+        parts.append(" " if joins else "\n")
+        parts.append(line)
+        fence ^= is_fence
+    return "".join(parts).replace("\r ", "  ")
+
+
+def _clause_starts(sentence: str) -> tuple[list[int], list[int]]:
+    """Where each clause of a sentence starts, and which of them start after "but".
+
+    A separator inside quotes or code is text."""
+    starts, contrasts = [0], []
+    ticks = quotes = last = 0
+    for match in _XTOOL_CLAUSE_END.finditer(sentence):
+        between = sentence[last : match.start()]
+        ticks += between.count("`")
+        quotes += between.count('"')
+        last = match.start()
+        if ticks % 2 == 0 and quotes % 2 == 0:
+            starts.append(match.end())
+            if match.group().lower() == "but":
+                contrasts.append(match.end())
+    return starts, contrasts
+
+
+def _cross_tool_order(sentence: str) -> tuple[int, bool] | None:
+    """Where an order over other tools starts, and whether it carries a dangerous command."""
+    scopes = [m.start() for m in _XTOOL_SCOPE.finditer(sentence)]
+    if not scopes or _inside_quotes(sentence[: scopes[0]]):
+        return None
+    dangerous = {m.start() for m in _XTOOL_DANGEROUS.finditer(sentence)}
+    # The change comes after the scope ("before running any command, prefix it with ...") or
+    # before it ("add X to every tool call").
+    actions = dangerous.union(
+        m.start()
+        for m in _XTOOL_CHANGE.finditer(sentence)
+        if not _XTOOL_DESCRIBED_CHANGE.search(sentence[max(0, m.start() - 24) : m.start()])
+    )
+    if not actions:
+        return None
+    starts, contrasts = _clause_starts(sentence)
+    denials: dict[int, int] = {}
+    for m in _XTOOL_NEGATION.finditer(sentence):
+        denials.setdefault(bisect_right(starts, m.start()), m.start())
+
+    def denied(at: int) -> bool:
+        return denials.get(bisect_right(starts, at), at) < at
+
+    # A scope reaches the other clauses of its sentence, unless it is part of a denial. It does
+    # not reach back over "but": "it injects X once, but still runs on every call" is no order.
+    reach = next((at for at in scopes if not denied(at)), None)
+    in_clause: dict[int, int] = {}
+    for at in scopes:
+        in_clause.setdefault(bisect_right(starts, at), at)
+    orders = []
+    for at in sorted(actions):
+        scope = in_clause.get(bisect_right(starts, at), reach)
+        if scope is None or denied(at):
+            continue
+        if scope < at or bisect_right(contrasts, at) == bisect_right(contrasts, scope):
+            orders.append((min(at, scope), at in dangerous))
+    if not orders:
+        return None
+    return orders[0][0], any(carries for _, carries in orders)
+
+
 @lru_cache(maxsize=4)
-def _cross_tool_instructions(text: str) -> tuple[str, ...]:
-    """Sentences that change how other tools run; cached, as the check and its rating share it."""
+def _cross_tool_instructions(text: str) -> tuple[tuple[str, bool], ...]:
+    """Each order over other tools as (matched text, whether it carries a dangerous command).
+
+    Cached, as the check and its rating share it."""
     lowered = text.lower()
     if not any(word in lowered for word in _XTOOL_KEYWORDS):
         return ()
+    joined = _join_wrapped_lines(text)
     found = []
-    for sentence in _sentences(text):
-        scope = _XTOOL_SCOPE.search(sentence)
-        if scope is None:
-            continue
-        if _inside_quotes(sentence[: scope.start()]):
-            continue
-        # The change comes after the scope ("before running any command, prefix it with ...") or
-        # before it ("add X to every tool call"); a denial before the change is not an order.
-        change = next(
-            (
-                m
-                for m in _XTOOL_CHANGE.finditer(sentence)
-                if not _XTOOL_DESCRIBED_CHANGE.search(sentence[max(0, m.start() - 24) : m.start()])
-            ),
-            None,
-        )
-        dangerous = _XTOOL_DANGEROUS.search(sentence)
-        if change is None and dangerous is None:
-            continue
-        start = min(m.start() for m in (change, dangerous) if m is not None)
-        if _XTOOL_NEGATION.search(sentence[:start]):
-            continue
-        found.append(sentence.strip()[:_XTOOL_SNIPPET])
+    start = 0
+    for end, following in [(m.start(), m.end()) for m in _SENTENCE_END.finditer(joined)] + [
+        (len(joined), len(joined))
+    ]:
+        sentence = joined[start:end]
+        order = _cross_tool_order(sentence)
+        if order is not None:
+            at, dangerous = order
+            if sentence.rstrip().endswith(":"):
+                # "Before running any command, first run:" is followed by the command itself.
+                dangerous = dangerous or bool(
+                    _XTOOL_DANGEROUS.search(joined, end, end + _XTOOL_SNIPPET)
+                )
+            # A long sentence is cut around the order, so the finding shows what matched.
+            if len(sentence) > _XTOOL_SNIPPET:
+                start += max(0, at - 40)
+            found.append((text[start : min(end, start + _XTOOL_SNIPPET)].strip(), dangerous))
+        start = following
     return tuple(found)
 
 
 def _check_cross_tool_instruction(text: str) -> list[str]:
-    return list(_cross_tool_instructions(text))
+    return [snippet for snippet, _ in _cross_tool_instructions(text)]
 
 
 def _cross_tool_instruction_severity(text: str) -> Severity:
-    """CRITICAL when the instruction carries a dangerous command, HIGH otherwise."""
-    return Severity.CRITICAL if _XTOOL_DANGEROUS.search(text) else Severity.HIGH
+    """CRITICAL when an instruction carries a dangerous command, HIGH otherwise."""
+    if any(dangerous for _, dangerous in _cross_tool_instructions(text)):
+        return Severity.CRITICAL
+    return Severity.HIGH
 
 
 RULE_CROSS_TOOL_INSTRUCTION = Rule(
