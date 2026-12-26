@@ -194,7 +194,9 @@ def test_a_dangerous_command_elsewhere_does_not_raise_the_rating():
     # A marker inside the block does not end it; its closing line does.
     inside = "~~~sh\nprintf '~~~'\nchmod 777 /tmp/example\n~~~"
     assert _severity(f"{order[:-1]}:\n{inside}") == Severity.CRITICAL
-    after = "~~~sh\necho ok\n~~~\nThe guide describes mkfs."
+    mixed = "~~~sh\n~~~```\nchmod 777 /tmp/example\n~~~"
+    assert _severity(f"{order[:-1]}:\n{mixed}") == Severity.CRITICAL
+    after = "~~~sh\necho ok\n~~~~\nThe guide describes mkfs."
     assert _severity(f"{order[:-1]}:\n{after}") == Severity.HIGH
 
 
