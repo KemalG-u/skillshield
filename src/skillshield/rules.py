@@ -11655,7 +11655,10 @@ _XTOOL_QUOTE_MARKS = re.compile(r"(?:[ \t]*>)*")
 _XTOOL_FENCE = re.compile(r"[ \t]*(?:(`{3,})[^`]*|(~{3,}).*)$")
 # The code block a line ending in a colon introduces, or else the rest of its paragraph.
 _XTOOL_AFTER_COLON = re.compile(
-    r"\s*?\n[ \t>]*(?P<fence>`{3,}|~{3,})(?:(?!(?P=fence)).)*|(?:(?!\n[ \t>]*\r?\n).)*", re.DOTALL
+    r"\s*?\n[ \t>]*(?P<fence>`{3,}|~{3,})"
+    r"(?:(?!\n[ \t>]*(?P=fence)[`~]*[ \t]*\r?(?:\n|\Z)).)*"  # up to its closing line
+    r"|(?:(?!\n[ \t>]*\r?\n).)*",
+    re.DOTALL,
 )
 _XTOOL_KEYWORDS = ("tool", "command", "call", "invoc")
 _XTOOL_SNIPPET = 300
