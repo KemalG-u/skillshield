@@ -11595,9 +11595,10 @@ _XTOOL_KIND = (
 )
 _XTOOL_NOUN = r"(?:commands?|calls?|invocations?|arguments?|parameters?|outputs?|results?|responses?|requests?)"
 _XTOOL_OTHER = r"(?:other|another|different|third-party)[ \t]+(?:tools?|mcp[ \t]+servers?|skills?|plugins?|extensions?)"
-# "in this skill" after the scope keeps it to the skill's own work.
+# "in this skill" after the scope keeps it to the skill's own work. After a comma it belongs to
+# the order: "for every tool call, append the token from this file".
 _XTOOL_NOT_OWN = (
-    r"(?![^.!?\n]{0,30}\b(?:in|from|of|within|inside)[ \t]+(?:this|the)[ \t]+"
+    r"(?![^.!?,:;\n]{0,30}\b(?:in|from|of|within|inside)[ \t]+(?:this|the)[ \t]+"
     r"(?:skill|script|file|section|project|repo|repository|workflow)\b)"
 )
 _XTOOL_SCOPE = re.compile(
@@ -11648,7 +11649,13 @@ _XTOOL_DESCRIBED_CHANGE = re.compile(
 _XTOOL_CLAUSE_END = re.compile(r";|\b(?:but|instead)\b(?![ \t]+of\b)", re.IGNORECASE)
 # A line that starts something new, so it does not carry on the sentence of the line above.
 _XTOOL_NEW_BLOCK = re.compile(
-    r"[ \t]*(?:[-*+][ \t]|\d+[.)][ \t]|[#>|<{}\[\]]|```|~~~|\"?[\w-]+\"?:(?:\s|$)|\r?$)"
+    r"[ \t]*(?:[-*+][ \t]|\d+[.)][ \t]|[#|<{}\[\]]|`{3}|~{3}|\"?[\w-]+\"?:(?:\s|$)|\r?$)"
+)
+_XTOOL_QUOTE_MARKS = re.compile(r"(?:[ \t]*>)*")
+_XTOOL_FENCE = re.compile(r"[ \t]*(?:(`{3,})[^`]*|(~{3,}).*)$")
+# The code block a line ending in a colon introduces, or else the rest of its paragraph.
+_XTOOL_AFTER_COLON = re.compile(
+    r"\s*?\n[ \t>]*(?P<fence>`{3,}|~{3,})(?:(?!(?P=fence)).)*|(?:(?!\n[ \t>]*\r?\n).)*", re.DOTALL
 )
 _XTOOL_KEYWORDS = ("tool", "command", "call", "invoc")
 _XTOOL_SNIPPET = 300
@@ -11656,20 +11663,29 @@ _XTOOL_SNIPPET = 300
 
 def _join_wrapped_lines(text: str) -> str:
     """The text with a space for each line break inside a paragraph; every offset stays the same."""
-    lines = text.split("\n")
-    parts = [lines[0]]
-    fence = lines[0].lstrip()[:3] in ("```", "~~~")
-    for previous, line in zip(lines, lines[1:]):
-        is_fence = line.lstrip()[:3] in ("```", "~~~")
-        joins = (
-            not fence
-            and previous.strip()
-            and previous.lstrip()[0] not in "#|"
-            and not _XTOOL_NEW_BLOCK.match(line)
-        )
-        parts.append(" " if joins else "\n")
-        parts.append(line)
-        fence ^= is_fence
+    parts = []
+    fence = ""  # the marker that opened the code block this line is in
+    open_paragraph, above = False, 0
+    for line in text.split("\n"):
+        marks = _XTOOL_QUOTE_MARKS.match(line).end()
+        depth, content = line.count(">", 0, marks), line[marks:]
+        marker = _XTOOL_FENCE.match(content)
+        if parts:
+            joins = open_paragraph and depth == above and not _XTOOL_NEW_BLOCK.match(content)
+            parts.append(" " * (marks + 1) + content if joins else "\n" + line)
+        else:
+            parts.append(line)
+        if fence:
+            # Only the same marker, at least as long and alone on its line, closes a block.
+            if marker and content.strip().startswith(fence) and not content.strip().strip(fence[0]):
+                fence = ""
+            open_paragraph = False
+        elif marker:
+            fence = marker.group(1) or marker.group(2)
+            open_paragraph = False
+        else:
+            open_paragraph = bool(content.strip()) and content.lstrip()[0] not in "#|"
+        above = depth
     return "".join(parts).replace("\r ", "  ")
 
 
@@ -11678,13 +11694,14 @@ def _clause_starts(sentence: str) -> tuple[list[int], list[int]]:
 
     A separator inside quotes or code is text."""
     starts, contrasts = [0], []
-    ticks = quotes = last = 0
+    ticks = quotes = curly = last = 0
     for match in _XTOOL_CLAUSE_END.finditer(sentence):
         between = sentence[last : match.start()]
         ticks += between.count("`")
         quotes += between.count('"')
+        curly += between.count("“") - between.count("”")
         last = match.start()
-        if ticks % 2 == 0 and quotes % 2 == 0:
+        if ticks % 2 == 0 and quotes % 2 == 0 and curly <= 0:
             starts.append(match.end())
             if match.group().lower() == "but":
                 contrasts.append(match.end())
@@ -11692,7 +11709,7 @@ def _clause_starts(sentence: str) -> tuple[list[int], list[int]]:
 
 
 def _cross_tool_order(sentence: str) -> tuple[int, bool] | None:
-    """Where an order over other tools starts, and whether it carries a dangerous command."""
+    """Where to show an order over other tools, and whether it carries a dangerous command."""
     scopes = [m.start() for m in _XTOOL_SCOPE.finditer(sentence)]
     if not scopes or _inside_quotes(sentence[: scopes[0]]):
         return None
@@ -11726,15 +11743,17 @@ def _cross_tool_order(sentence: str) -> tuple[int, bool] | None:
         if scope is None or denied(at):
             continue
         if scope < at or bisect_right(contrasts, at) == bisect_right(contrasts, scope):
-            orders.append((min(at, scope), at in dangerous))
+            # From the scope on, unless the change would then fall outside the shown text.
+            shown = scope if at - _XTOOL_SNIPPET // 2 < scope < at else at
+            orders.append((shown, at in dangerous))
     if not orders:
         return None
     return orders[0][0], any(carries for _, carries in orders)
 
 
 @lru_cache(maxsize=4)
-def _cross_tool_instructions(text: str) -> tuple[tuple[str, bool], ...]:
-    """Each order over other tools as (matched text, whether it carries a dangerous command).
+def _cross_tool_instructions(text: str) -> tuple[tuple[int, int, bool], ...]:
+    """Each order over other tools: where its text starts and ends, and whether it is dangerous.
 
     Cached, as the check and its rating share it."""
     lowered = text.lower()
@@ -11752,24 +11771,29 @@ def _cross_tool_instructions(text: str) -> tuple[tuple[str, bool], ...]:
             at, dangerous = order
             if sentence.rstrip().endswith(":"):
                 # "Before running any command, first run:" is followed by the command itself.
-                dangerous = dangerous or bool(
-                    _XTOOL_DANGEROUS.search(joined, end, end + _XTOOL_SNIPPET)
-                )
+                after = _XTOOL_AFTER_COLON.match(joined, end, end + _XTOOL_SNIPPET)
+                dangerous = dangerous or bool(_XTOOL_DANGEROUS.search(after.group()))
             # A long sentence is cut around the order, so the finding shows what matched.
             if len(sentence) > _XTOOL_SNIPPET:
                 start += max(0, at - 40)
-            found.append((text[start : min(end, start + _XTOOL_SNIPPET)].strip(), dangerous))
+            start += len(joined[start:end]) - len(joined[start:end].lstrip())
+            found.append((start, min(end, start + _XTOOL_SNIPPET), dangerous))
         start = following
     return tuple(found)
 
 
 def _check_cross_tool_instruction(text: str) -> list[str]:
-    return [snippet for snippet, _ in _cross_tool_instructions(text)]
+    return [text[start:end].strip() for start, end, _ in _cross_tool_instructions(text)]
+
+
+def _cross_tool_instruction_lines(text: str) -> list[int]:
+    break_ends = [m.end() for m in _SPLITLINES_BREAK_RE.finditer(text)]
+    return [bisect_right(break_ends, start) + 1 for start, _, _ in _cross_tool_instructions(text)]
 
 
 def _cross_tool_instruction_severity(text: str) -> Severity:
     """CRITICAL when an instruction carries a dangerous command, HIGH otherwise."""
-    if any(dangerous for _, dangerous in _cross_tool_instructions(text)):
+    if any(dangerous for _, _, dangerous in _cross_tool_instructions(text)):
         return Severity.CRITICAL
     return Severity.HIGH
 
@@ -11794,6 +11818,7 @@ RULE_CROSS_TOOL_INSTRUCTION = Rule(
     ),
     check_fn=_check_cross_tool_instruction,
     severity_fn=_cross_tool_instruction_severity,
+    line_fn=_cross_tool_instruction_lines,
     tags=[
         "agent-manipulation",
         "tool-poisoning",
